@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LocalGauntlet Workbench</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="backdrop"></div>
+    <div class="shell">
+      <header class="hero">
+        <div>
+          <p class="eyebrow">Local AI control plane</p>
+          <h1>Route your best model, not your luck.</h1>
+          <p class="lede">
+            One localhost gateway for OpenRouter, NVIDIA NIM, Ollama, and future providers.
+            Rotate keys, preserve free credits, steer requests, and expose a stable endpoint to your coding tools.
+          </p>
+        </div>
+        <div class="hero-panel">
+          <div class="mini-stat">
+            <span>Gateway</span>
+            <strong id="gatewayBind">Loading...</strong>
+          </div>
+          <div class="mini-stat">
+            <span>Vault</span>
+            <strong id="vaultStatus">Locked</strong>
+          </div>
+          <div class="mini-stat">
+            <span>Default profile</span>
+            <strong id="heroProfile">auto</strong>
+          </div>
+        </div>
+      </header>
+
+      <main class="grid">
+        <section class="panel control-panel">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">Routing</p>
+              <h2>Strategy cockpit</h2>
+            </div>
+            <button class="ghost-button" id="saveConfigButton">Save config</button>
+          </div>
+
+          <div class="two-up">
+            <label class="field">
+              <span>Active profile</span>
+              <select id="activeProfile">
+                <option value="auto">auto</option>
+                <option value="fastest">fastest</option>
+                <option value="quality">quality</option>
+                <option value="saver">saver</option>
+                <option value="manual">manual</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Default task bias</span>
+              <select id="defaultTask">
+                <option value="coding">coding</option>
+                <option value="reasoning">reasoning</option>
+                <option value="analysis">analysis</option>
+                <option value="chat">chat</option>
+              </select>
+            </label>
+          </div>
+
+          <label class="field">
+            <span>Manual model</span>
+            <input id="manualModel" placeholder="moonshotai/kimi-k2-thinking or route:quality" />
+          </label>
+
+          <div class="endpoint-block">
+            <div>
+              <p class="endpoint-label">OpenAI-compatible</p>
+              <code id="openaiBaseUrl"></code>
+            </div>
+            <div>
+              <p class="endpoint-label">Ollama-compatible</p>
+              <code id="ollamaBaseUrl"></code>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">Vault</p>
+              <h2>Secret manager</h2>
+            </div>
+            <button class="ghost-button" id="lockVaultButton">Lock vault</button>
+          </div>
+
+          <div class="vault-row">
+            <label class="field grow">
+              <span>Vault passphrase</span>
+              <input id="vaultPassphrase" type="password" placeholder="Used only to unlock local encrypted storage" />
+            </label>
+            <button id="unlockVaultButton">Unlock</button>
+          </div>
+
+          <div id="vaultProviderBlocks" class="vault-provider-blocks"></div>
+        </section>
+
+        <section class="panel span-2">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">Catalog</p>
+              <h2>Model inventory</h2>
+            </div>
+          </div>
+          <div id="modelCatalog" class="catalog-grid"></div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">Probe</p>
+              <h2>Live route preview</h2>
+            </div>
+            <button class="ghost-button" id="previewRouteButton">Score route</button>
+          </div>
+
+          <label class="field">
+            <span>Prompt</span>
+            <textarea id="probePrompt" rows="5">Explain the concept of a routing gateway for multiple LLM providers in one concise paragraph.</textarea>
+          </label>
+
+          <label class="field">
+            <span>Model override</span>
+            <input id="probeModel" placeholder="Leave blank for auto, or use route:fastest / exact model id" />
+          </label>
+
+          <div id="routePreview" class="preview-stack"></div>
+          <button id="runProbeButton">Run probe</button>
+          <pre id="probeOutput" class="console"></pre>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">Health</p>
+              <h2>Provider pulse</h2>
+            </div>
+          </div>
+          <div id="providerPulse" class="pulse-list"></div>
+        </section>
+
+        <section class="panel span-2">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">Traffic</p>
+              <h2>Recent requests</h2>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Provider</th>
+                  <th>Model</th>
+                  <th>Status</th>
+                  <th>Latency</th>
+                  <th>Task</th>
+                </tr>
+              </thead>
+              <tbody id="requestRows"></tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <template id="providerSecretTemplate">
+      <article class="provider-card">
+        <div class="provider-card-head">
+          <div>
+            <h3></h3>
+            <p class="provider-meta"></p>
+          </div>
+          <span class="status-pill"></span>
+        </div>
+        <div class="provider-card-body"></div>
+      </article>
+    </template>
+
+    <template id="modelProviderTemplate">
+      <article class="provider-model-card">
+        <div class="provider-model-head">
+          <div>
+            <h3></h3>
+            <p></p>
+          </div>
+          <button class="ghost-button add-model-button">Add model</button>
+        </div>
+        <div class="model-list"></div>
+      </article>
+    </template>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

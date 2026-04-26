@@ -1,0 +1,9 @@
+{
+  "name": "localgauntlet-workbench",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local-first AI routing workbench for OpenRouter, NVIDIA NIM, and Ollama-compatible providers.",
+  "scripts": {
+    "start": "node server.js"
+  }
+}
