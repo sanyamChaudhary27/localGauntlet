@@ -266,6 +266,7 @@ function renderModelCatalog() {
         enabled: true,
         quality: 75,
         speed: 75,
+        priority: 0,
         tags: []
       });
       state.bootstrap.config = nextConfig;
@@ -296,6 +297,10 @@ function renderModelRow(providerId, model, index) {
       <label class="field">
         <span>Speed</span>
         <input data-model-speed type="number" min="1" max="100" value="${model.speed}" />
+      </label>
+      <label class="field">
+        <span>Priority</span>
+        <input data-model-priority type="number" min="-50" max="50" value="${model.priority || 0}" />
       </label>
       <label class="field">
         <span>Tags</span>
@@ -329,6 +334,7 @@ function updateModelFromRow(providerId, index, row) {
     id: row.querySelector("[data-model-id]").value.trim(),
     quality: Number(row.querySelector("[data-model-quality]").value || 75),
     speed: Number(row.querySelector("[data-model-speed]").value || 75),
+    priority: Number(row.querySelector("[data-model-priority]").value || 0),
     tags: row.querySelector("[data-model-tags]").value.split(",").map((item) => item.trim()).filter(Boolean),
     enabled: row.querySelector("[data-model-enabled]").checked
   };

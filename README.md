@@ -11,7 +11,7 @@ Local-first AI routing dashboard and proxy for:
 
 - Stores provider credentials in a local encrypted vault
 - Rotates OpenRouter keys with daily caps and cooldowns
-- Scores models by quality, speed, reliability, and budget pressure
+- Scores models by quality, speed, reliability, budget pressure, and per-model priority
 - Exposes both OpenAI-style and Ollama-style endpoints on localhost
 - Shows a dashboard for routing policy, health, probes, and request history
 
@@ -43,6 +43,7 @@ NVIDIA_NIM_KEY=...
 
 - OpenAI-compatible: `http://127.0.0.1:8787/v1`
 - Ollama-compatible: `http://127.0.0.1:8787`
+- Anthropic-compatible for Claude Code: `http://127.0.0.1:8787`
 
 Route aliases are exposed as models too:
 
@@ -51,6 +52,34 @@ Route aliases are exposed as models too:
 - `route:quality`
 - `route:saver`
 - `route:manual`
+
+The default NVIDIA catalog prioritizes `z-ai/glm-5.1` while it is healthy. Quota, rate-limit, or exceeded-credit responses put that provider route on a short cooldown so the gateway can fall back to other candidates.
+
+## Claude Code
+
+Start the gateway:
+
+```powershell
+node server.js
+```
+
+In another shell, point Claude Code at the local Anthropic-compatible facade:
+
+```powershell
+$env:ANTHROPIC_BASE_URL="http://127.0.0.1:8787"
+$env:ANTHROPIC_API_KEY="localgauntlet"
+$env:CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS="1"
+$env:DISABLE_TELEMETRY="1"
+claude --bare -p --model sonnet --tools "" "Reply with exactly: gateway-ok"
+```
+
+For a no-credit protocol smoke test, launch the gateway with:
+
+```powershell
+$env:WORKBENCH_MOCK_UPSTREAM="1"
+$env:WORKBENCH_MOCK_RESPONSE="gateway-ok"
+node server.js
+```
 
 ## Notes
 

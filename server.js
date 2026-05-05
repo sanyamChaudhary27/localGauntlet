@@ -15,6 +15,9 @@ const PORT = Number(env.WORKBENCH_PORT || process.env.WORKBENCH_PORT || 8787);
 const HOST = env.WORKBENCH_BIND || process.env.WORKBENCH_BIND || "127.0.0.1";
 const APP_TITLE = env.WORKBENCH_TITLE || "LocalGauntlet Workbench";
 const OPENROUTER_REFERER = env.OPENROUTER_REFERER || `http://${HOST}:${PORT}`;
+const UPSTREAM_TIMEOUT_MS = Number(env.WORKBENCH_UPSTREAM_TIMEOUT_MS || process.env.WORKBENCH_UPSTREAM_TIMEOUT_MS || 45000);
+const MOCK_UPSTREAM = (env.WORKBENCH_MOCK_UPSTREAM || process.env.WORKBENCH_MOCK_UPSTREAM || "") === "1";
+const MOCK_RESPONSE = env.WORKBENCH_MOCK_RESPONSE || process.env.WORKBENCH_MOCK_RESPONSE || "gateway-ok";
 const ENV_SECRETS = loadEnvSecrets(env);
 
 ensureDir(DATA_DIR);
@@ -99,6 +102,18 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, result);
     }
 
+    if (req.method === "POST" && route === "/v1/messages") {
+      const body = await readJson(req);
+      return await handleAnthropicMessages(req, res, body);
+    }
+
+    if (req.method === "POST" && route === "/v1/messages/count_tokens") {
+      const body = await readJson(req);
+      return sendJson(res, 200, {
+        input_tokens: estimateAnthropicInputTokens(body)
+      });
+    }
+
     if (req.method === "GET" && route === "/v1/models") {
       return sendJson(res, 200, {
         object: "list",
@@ -113,7 +128,7 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && route === "/v1/chat/completions") {
       const body = await readJson(req);
-      return handleOpenAIChat(req, res, body);
+      return await handleOpenAIChat(req, res, body);
     }
 
     if (req.method === "GET" && route === "/api/tags") {
@@ -130,7 +145,7 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && route === "/api/chat") {
       const body = await readJson(req);
-      return handleOllamaChat(req, res, body);
+      return await handleOllamaChat(req, res, body);
     }
 
     if (req.method === "GET" && (route === "/" || route.startsWith("/assets/") || route.endsWith(".css") || route.endsWith(".js"))) {
@@ -317,10 +332,19 @@ function sanitizeConfig(candidate) {
         baseUrl: "https://integrate.api.nvidia.com/v1",
         models: [
           {
+            id: "z-ai/glm-5.1",
+            enabled: true,
+            quality: 99,
+            speed: 88,
+            priority: 18,
+            tags: ["chat", "coding", "reasoning", "analysis"]
+          },
+          {
             id: "moonshotai/kimi-k2-thinking",
             enabled: true,
             quality: 95,
             speed: 65,
+            priority: 0,
             tags: ["reasoning", "analysis", "coding"]
           }
         ]
@@ -358,15 +382,33 @@ function sanitizeConfig(candidate) {
   for (const providerId of Object.keys(defaults.providers)) {
     const fallback = defaults.providers[providerId];
     const source = candidate.providers?.[providerId] || {};
+    const sourceModels = Array.isArray(source.models) ? source.models : [];
     config.providers[providerId] = {
       enabled: source.enabled !== undefined ? Boolean(source.enabled) : fallback.enabled,
       kind: fallback.kind,
       baseUrl: typeof source.baseUrl === "string" && source.baseUrl.trim() ? source.baseUrl.trim() : fallback.baseUrl,
-      models: normalizeModelList(Array.isArray(source.models) ? source.models : fallback.models)
+      models: normalizeModelList(mergeModelLists(fallback.models, sourceModels))
     };
   }
 
   return config;
+}
+
+function mergeModelLists(defaultModels, userModels) {
+  const merged = [];
+  const userById = new Map(userModels.map((item) => [item?.id, item]).filter(([id]) => typeof id === "string" && id.trim()));
+
+  for (const defaultModel of defaultModels) {
+    const userModel = userById.get(defaultModel.id);
+    merged.push(userModel ? { ...defaultModel, ...userModel } : defaultModel);
+    userById.delete(defaultModel.id);
+  }
+
+  for (const userModel of userById.values()) {
+    merged.push(userModel);
+  }
+
+  return merged;
 }
 
 function normalizeModelList(input) {
@@ -389,6 +431,7 @@ function normalizeModelList(input) {
       enabled: item.enabled !== undefined ? Boolean(item.enabled) : true,
       quality: clampNumber(item.quality, 1, 100, 75),
       speed: clampNumber(item.speed, 1, 100, 75),
+      priority: clampNumber(item.priority, -50, 50, 0),
       tags: normalizeTags(item.tags)
     });
   }
@@ -677,7 +720,7 @@ function buildRoutePreview(body) {
   const profile = normalizeProfileOverride(body.routeProfile, body.explicitModel);
   const preview = scoreCandidates({
     messages,
-    explicitModel: body.explicitModel,
+    explicitModel: unwrapRouteAlias(body.explicitModel),
     profile,
     stream: false
   });
@@ -700,6 +743,7 @@ function serializeCandidate(item) {
     reliability: roundNumber(item.reliabilityScore),
     budget: roundNumber(item.budgetScore),
     freeBias: roundNumber(item.freeScore),
+    priority: roundNumber(item.priorityScore),
     selectedKey: item.selectedKey ? {
       label: item.selectedKey.label,
       remainingRatio: roundNumber(computeRemainingRatio(getKeyStat(item.selectedKey.id).usedToday, item.selectedKey.maxDailyRequests))
@@ -808,19 +852,24 @@ function scoreCandidates(options) {
       const speedScore = getSpeedScore(providerId, model);
       const budgetScore = getBudgetScore(providerId, keyChoice);
       const freeScore = getFreeScore(providerId, model.id);
+      const priorityScore = Number(model.priority || 0);
       const reasons = [
         `quality ${Math.round(qualityScore)}`,
         `speed ${Math.round(speedScore)}`,
         `reliability ${Math.round(reliabilityScore)}`,
         `budget ${Math.round(budgetScore)}`
       ];
+      if (priorityScore) {
+        reasons.push(`priority ${Math.round(priorityScore)}`);
+      }
 
       const score =
         qualityScore * weights.quality +
         speedScore * weights.speed +
         reliabilityScore * weights.reliability +
         budgetScore * weights.budget +
-        freeScore * weights.freeBias;
+        freeScore * weights.freeBias +
+        priorityScore;
 
       candidates.push({
         providerId,
@@ -834,6 +883,7 @@ function scoreCandidates(options) {
         speedScore,
         budgetScore,
         freeScore,
+        priorityScore,
         score,
         reasons
       });
@@ -960,6 +1010,11 @@ function pickCredential(providerId, providerSecret) {
     return null;
   }
 
+  const stat = getKeyStat(providerId);
+  if (stat.cooldownUntil && Date.parse(stat.cooldownUntil) > Date.now()) {
+    return null;
+  }
+
   return {
     id: providerId,
     label: providerId,
@@ -1008,6 +1063,9 @@ function getBudgetScore(providerId, credential) {
     return 40;
   }
   const stat = getKeyStat(credential.id);
+  if (stat.cooldownUntil && Date.parse(stat.cooldownUntil) > Date.now()) {
+    return 0;
+  }
   return computeRemainingRatio(stat.usedToday, credential.maxDailyRequests) * 100;
 }
 
@@ -1070,8 +1128,6 @@ function roundNumber(value) {
 }
 
 async function handleOpenAIChat(req, res, body) {
-  requireUnlocked();
-
   const result = await executeGatewayChat({
     messages: normalizeMessages(body.messages, body.prompt),
     explicitModel: typeof body.model === "string" ? body.model : "",
@@ -1089,8 +1145,6 @@ async function handleOpenAIChat(req, res, body) {
 }
 
 async function handleOllamaChat(req, res, body) {
-  requireUnlocked();
-
   const result = await executeGatewayChat({
     messages: normalizeMessages(body.messages, body.prompt),
     explicitModel: typeof body.model === "string" ? body.model : "",
@@ -1108,6 +1162,182 @@ async function handleOllamaChat(req, res, body) {
   return sendJson(res, 200, formatAsOllamaResponse(result));
 }
 
+async function handleAnthropicMessages(req, res, body) {
+  const messages = convertAnthropicMessages(body);
+  const explicitModel = mapAnthropicModelToGateway(body.model);
+  const routeProfile = explicitModel.startsWith("route:") ? explicitModel.slice("route:".length) : undefined;
+  const result = await executeGatewayChat({
+    messages,
+    explicitModel,
+    routeProfile,
+    stream: false,
+    temperature: body.temperature,
+    max_tokens: body.max_tokens,
+    tools: convertAnthropicTools(body.tools),
+    requestedFormat: "anthropic"
+  });
+
+  const payload = formatAsAnthropicResponse(result, body.model || result.route.modelId);
+  if (body.stream) {
+    return sendAnthropicStream(res, payload);
+  }
+
+  return sendJson(res, 200, payload);
+}
+
+function convertAnthropicMessages(body) {
+  const messages = [];
+  const system = stringifyAnthropicContent(body.system);
+  if (system) {
+    messages.push({ role: "system", content: system });
+  }
+
+  for (const message of Array.isArray(body.messages) ? body.messages : []) {
+    const role = message.role === "assistant" ? "assistant" : "user";
+    const content = stringifyAnthropicContent(message.content);
+    if (content) {
+      messages.push({ role, content });
+    }
+  }
+
+  return messages.length ? messages : [{ role: "user", content: "Hello." }];
+}
+
+function stringifyAnthropicContent(content) {
+  if (!content) {
+    return "";
+  }
+  if (typeof content === "string") {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    return "";
+  }
+
+  return content
+    .map((block) => {
+      if (typeof block === "string") {
+        return block;
+      }
+      if (block.type === "text") {
+        return block.text || "";
+      }
+      if (block.type === "tool_result") {
+        const text = stringifyAnthropicContent(block.content);
+        return `Tool result ${block.tool_use_id || ""}:\n${text}`;
+      }
+      if (block.type === "tool_use") {
+        return `Tool call ${block.name || ""}:\n${JSON.stringify(block.input || {})}`;
+      }
+      return "";
+    })
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+function convertAnthropicTools(tools) {
+  if (!Array.isArray(tools)) {
+    return undefined;
+  }
+
+  return tools
+    .filter((tool) => tool && typeof tool.name === "string")
+    .map((tool) => ({
+      type: "function",
+      function: {
+        name: tool.name,
+        description: tool.description || "",
+        parameters: tool.input_schema || { type: "object", properties: {} }
+      }
+    }));
+}
+
+function mapAnthropicModelToGateway(model) {
+  if (!model || typeof model !== "string") {
+    return "route:auto";
+  }
+  if (model.startsWith("route:") || listGatewayModels().some((item) => item.id === model)) {
+    return model;
+  }
+
+  const lowered = model.toLowerCase();
+  if (lowered.includes("opus")) {
+    return "route:quality";
+  }
+  if (lowered.includes("haiku")) {
+    return "route:fastest";
+  }
+  return "route:auto";
+}
+
+function formatAsAnthropicResponse(result, requestedModel) {
+  return {
+    id: `msg_${crypto.randomUUID().replace(/-/g, "")}`,
+    type: "message",
+    role: "assistant",
+    model: requestedModel || result.route.modelId,
+    content: [
+      {
+        type: "text",
+        text: result.output || ""
+      }
+    ],
+    stop_reason: "end_turn",
+    stop_sequence: null,
+    usage: {
+      input_tokens: result.raw?.usage?.prompt_tokens || estimateTextTokens(result.route?.promptPreview || ""),
+      output_tokens: result.raw?.usage?.completion_tokens || estimateTextTokens(result.output || "")
+    },
+    localgauntlet_route: {
+      provider: result.route.providerId,
+      model: result.route.modelId,
+      profile: result.profile,
+      taskType: result.taskType
+    }
+  };
+}
+
+function sendAnthropicStream(res, message) {
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive"
+  });
+
+  const text = message.content?.[0]?.text || "";
+  const contentBlock = { type: "text", text: "" };
+  const delta = { type: "text_delta", text };
+
+  writeSse(res, "message_start", { type: "message_start", message: { ...message, content: [] } });
+  writeSse(res, "content_block_start", { type: "content_block_start", index: 0, content_block: contentBlock });
+  writeSse(res, "content_block_delta", { type: "content_block_delta", index: 0, delta });
+  writeSse(res, "content_block_stop", { type: "content_block_stop", index: 0 });
+  writeSse(res, "message_delta", {
+    type: "message_delta",
+    delta: { stop_reason: message.stop_reason, stop_sequence: null },
+    usage: { output_tokens: message.usage.output_tokens }
+  });
+  writeSse(res, "message_stop", { type: "message_stop" });
+  res.end();
+}
+
+function writeSse(res, event, payload) {
+  res.write(`event: ${event}\n`);
+  res.write(`data: ${JSON.stringify(payload)}\n\n`);
+}
+
+function estimateAnthropicInputTokens(body) {
+  const text = [
+    stringifyAnthropicContent(body.system),
+    ...(Array.isArray(body.messages) ? body.messages.map((message) => stringifyAnthropicContent(message.content)) : [])
+  ].join("\n");
+  return estimateTextTokens(text);
+}
+
+function estimateTextTokens(text) {
+  return Math.max(1, Math.ceil(String(text || "").length / 4));
+}
+
 async function executeGatewayChat(options) {
   const resolvedProfile = normalizeProfileOverride(options.routeProfile, options.explicitModel);
   const scored = scoreCandidates({
@@ -1118,7 +1348,7 @@ async function executeGatewayChat(options) {
   });
 
   if (!scored.selected) {
-    const error = new Error("No reachable models are configured. Unlock the vault and add credentials first.");
+    const error = new Error("No reachable models are configured. Add runtime env keys, unlock the vault, or enable a local Ollama model first.");
     error.statusCode = 400;
     error.expose = true;
     throw error;
@@ -1151,9 +1381,35 @@ function unwrapRouteAlias(explicitModel) {
 
 async function executeProviderRequest(route, options, profile, taskType) {
   const started = Date.now();
-  const upstream = route.providerKind === "ollama"
-    ? await callOllamaUpstream(route, options)
-    : await callOpenAIStyleUpstream(route, options);
+
+  if (MOCK_UPSTREAM) {
+    markSuccess(route, Date.now() - started, options.messages, profile, taskType);
+    return {
+      route,
+      profile,
+      taskType,
+      output: MOCK_RESPONSE,
+      raw: {
+        usage: {
+          prompt_tokens: estimateTextTokens(options.messages.map((item) => item.content).join("\n")),
+          completion_tokens: estimateTextTokens(MOCK_RESPONSE)
+        }
+      },
+      createdAt: Date.now(),
+      latencyMs: Date.now() - started
+    };
+  }
+
+  let upstream;
+
+  try {
+    upstream = route.providerKind === "ollama"
+      ? await callOllamaUpstream(route, options)
+      : await callOpenAIStyleUpstream(route, options);
+  } catch (error) {
+    markFailure(route, 599, error.message);
+    throw error;
+  }
 
   if (!upstream.ok) {
     const details = await safeReadText(upstream);
@@ -1211,7 +1467,7 @@ function markFailure(route, status, details) {
     stat.failures += 1;
     stat.lastStatus = `error:${status}`;
     stat.lastError = String(details || "").slice(0, 180);
-    if (status === 429 || status >= 500) {
+    if (shouldCooldownFailure(status, details)) {
       stat.cooldownUntil = new Date(Date.now() + 5 * 60 * 1000).toISOString();
     }
   }
@@ -1229,6 +1485,20 @@ function markFailure(route, status, details) {
   saveState();
 }
 
+function shouldCooldownFailure(status, details) {
+  const text = String(details || "").toLowerCase();
+  return (
+    status === 402 ||
+    status === 403 ||
+    status === 429 ||
+    (status >= 500 && status !== 599) ||
+    text.includes("rate limit") ||
+    text.includes("quota") ||
+    text.includes("exceeded") ||
+    text.includes("insufficient credit")
+  );
+}
+
 async function callOpenAIStyleUpstream(route, options) {
   const providerConfig = state.config.providers[route.providerId];
   const url = `${providerConfig.baseUrl.replace(/\/$/, "")}/chat/completions`;
@@ -1242,16 +1512,23 @@ async function callOpenAIStyleUpstream(route, options) {
     headers["X-Title"] = APP_TITLE;
   }
 
-  return fetch(url, {
+  const payload = {
+    model: route.modelId,
+    messages: options.messages,
+    temperature: options.temperature ?? 0.2,
+    max_tokens: options.max_tokens,
+    stream: Boolean(options.stream)
+  };
+
+  if (Array.isArray(options.tools) && options.tools.length) {
+    payload.tools = options.tools;
+    payload.tool_choice = "auto";
+  }
+
+  return fetchWithTimeout(url, {
     method: "POST",
     headers,
-    body: JSON.stringify({
-      model: route.modelId,
-      messages: options.messages,
-      temperature: options.temperature ?? 0.2,
-      max_tokens: options.max_tokens,
-      stream: Boolean(options.stream)
-    })
+    body: JSON.stringify(payload)
   });
 }
 
@@ -1265,7 +1542,7 @@ async function callOllamaUpstream(route, options) {
     headers["Authorization"] = `Bearer ${vaultCache.ollama.apiKey}`;
   }
 
-  return fetch(`${providerConfig.baseUrl.replace(/\/$/, "")}/api/chat`, {
+  return fetchWithTimeout(`${providerConfig.baseUrl.replace(/\/$/, "")}/api/chat`, {
     method: "POST",
     headers,
     body: JSON.stringify({
@@ -1278,6 +1555,20 @@ async function callOllamaUpstream(route, options) {
       }
     })
   });
+}
+
+async function fetchWithTimeout(url, options) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 function buildStreamingResponse(route, options, upstream, profile, taskType, started) {

@@ -319,7 +319,7 @@ code {
 .model-meta {
   display: grid;
   gap: 10px;
-  grid-template-columns: 1.5fr 0.6fr 0.6fr 1fr auto;
+  grid-template-columns: 1.5fr 0.6fr 0.6fr 0.6fr 1fr auto;
   align-items: end;
 }
 
